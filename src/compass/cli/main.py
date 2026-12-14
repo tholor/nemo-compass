@@ -99,6 +99,7 @@ from trace_ingest.loaders.arize_ax import (
     ArizeAXTraceLoader,
 )
 from trace_ingest.loaders.gym import GymTraceLoader
+from trace_ingest.loaders.hep import HEP_DEFAULT_MAX_TRACES, HepTraceConfig, HepTraceLoader
 from trace_ingest.loaders.phoenix import (
     PHOENIX_DEFAULT_MAX_TRACES,
     PhoenixTraceConfig,
@@ -137,6 +138,10 @@ def _check_environment(config: RunConfig) -> str:
     if config.trace.phoenix is not None and not (config.trace.phoenix.base_url or "").strip():
         required["PHOENIX_ENDPOINT — Phoenix URL; or set trace.phoenix.base_url"] = os.environ.get(
             "PHOENIX_ENDPOINT"
+        )
+    if config.trace.hep is not None:
+        required["HEP_API_KEY — API key for the Haystack Enterprise Platform"] = os.environ.get(
+            "HEP_API_KEY"
         )
     if config.trace.langfuse is not None:
         for name in ("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY"):
@@ -180,6 +185,18 @@ def _configured_trace_loader(config: TraceConfig) -> TraceLoader:
                 to_timestamp=source.to_timestamp,
                 base_url=source.base_url,
                 max_traces=config.max_traces or PHOENIX_DEFAULT_MAX_TRACES,
+            )
+        )
+    if config.hep is not None:
+        source = config.hep
+        return HepTraceLoader(
+            HepTraceConfig(
+                workspace=source.workspace,
+                service_id=source.service_id,
+                from_timestamp=source.from_timestamp,
+                to_timestamp=source.to_timestamp,
+                api_url=source.api_url,
+                max_traces=config.max_traces or HEP_DEFAULT_MAX_TRACES,
             )
         )
     if config.arize_ax is not None:

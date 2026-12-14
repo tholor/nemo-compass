@@ -38,6 +38,7 @@ from compass.trace_loaders.intake import IntakeTraceLoaderConfig
 from compass.trace_loaders.langfuse import validate_langfuse_time_window
 from trace_ingest.loaders.arize_ax import validate_arize_ax_selection
 from trace_ingest.loaders.gym import GymTraceConfig
+from trace_ingest.loaders.hep import validate_hep_selection
 from trace_ingest.loaders.phoenix import validate_phoenix_selection
 
 _CONFIG_MODEL_SETTINGS = SettingsConfigDict(
@@ -142,6 +143,23 @@ class ArizeAXConfig(ConfigModel):
         return self
 
 
+class HepConfig(ConfigModel):
+    """Read complete runs of one Haystack Enterprise Platform service."""
+
+    workspace: str
+    service_id: str
+    from_timestamp: datetime
+    to_timestamp: datetime
+    api_url: str | None = None
+
+    @model_validator(mode="after")
+    def selection_is_valid(self) -> HepConfig:
+        validate_hep_selection(
+            self.workspace, self.service_id, self.from_timestamp, self.to_timestamp
+        )
+        return self
+
+
 class PhoenixConfig(ConfigModel):
     """Read complete traces from an Arize Phoenix project."""
 
@@ -233,6 +251,9 @@ class TraceConfig(ConfigModel):
     phoenix: PhoenixConfig | None = Field(
         default=None, description="Live Arize Phoenix trace loader"
     )
+    hep: HepConfig | None = Field(
+        default=None, description="Live Haystack Enterprise Platform trace loader"
+    )
     langfuse: LangfuseConfig | None = Field(
         default=None,
         description="Live Langfuse v3/v4 trace loader",
@@ -264,6 +285,7 @@ class TraceConfig(ConfigModel):
                 self.braintrust,
                 self.arize_ax,
                 self.phoenix,
+                self.hep,
                 self.langfuse,
                 self.langfuse_trace_export_file,
                 self.langsmith,

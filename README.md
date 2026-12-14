@@ -43,6 +43,7 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then choo
 | Braintrust project logs and experiments | [Braintrust](docs/sources/braintrust.md) |
 | Arize AX project traces | [Arize AX](docs/sources/arize-ax.md) |
 | Arize Phoenix project traces | [Arize Phoenix](docs/sources/phoenix.md) |
+| Haystack Enterprise Platform service runs | [Haystack Enterprise Platform](docs/sources/hep.md) |
 | LangSmith traces and feedback | [LangSmith](docs/sources/langsmith.md) |
 | Langfuse traces and scores | [Langfuse](docs/sources/langfuse.md) |
 | MLflow traces and assessments | [MLflow](docs/sources/mlflow.md) |
