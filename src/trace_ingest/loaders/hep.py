@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Read Haystack Enterprise Platform (HEP) service runs through the platform's REST API."""
+"""Read Haystack Enterprise Platform (HEP) service runs through its REST API or from run exports."""
 
 from __future__ import annotations
 
@@ -12,15 +12,24 @@ import logging
 import os
 import re
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import cache
-from typing import Any
+from pathlib import Path
+from typing import Any, Protocol, TypeVar
 from urllib.parse import quote, urlsplit
 
 import httpx
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    TypeAdapter,
+    ValidationError,
+)
 
 from trace_ingest.loaders.helper.merge import Record, assemble
 from trace_ingest.loaders.helper.token_counts import count, token_counts
@@ -39,7 +48,7 @@ from trace_ingest.models import (
     TraceAggregate,
     TraceSnapshot,
 )
-from trace_ingest.source_links import validate_source_url
+from trace_ingest.source_links import file_source_url, validate_source_url
 
 HEP_DEFAULT_MAX_TRACES = 100
 HEP_DEFAULT_API_URL = "https://api.cloud.deepset.ai"
@@ -93,7 +102,13 @@ class HepTraceConfig:
             raise ValueError("max_traces must be at least 1")
 
 
-class HepTraceDescription(TraceDescription):
+class _HepCorpusDescription(TraceDescription):
+    """Corpus facts shared by live and export sources."""
+
+    span_count: int
+
+
+class HepTraceDescription(_HepCorpusDescription):
     """Selection and corpus facts without credentials."""
 
     api_url: str
@@ -102,7 +117,28 @@ class HepTraceDescription(TraceDescription):
     from_timestamp: str
     to_timestamp: str
     max_traces: int
-    span_count: int
+
+
+@dataclass(frozen=True)
+class HepFileTraceConfig:
+    """Run exports of one service: a ``.json`` export, a ``.jsonl`` of them, or a directory."""
+
+    path: Path
+    max_traces: int = HEP_DEFAULT_MAX_TRACES
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "path", Path(self.path))
+        if self.max_traces < 1:
+            raise ValueError("max_traces must be at least 1")
+
+
+class HepFileTraceDescription(_HepCorpusDescription):
+    """Corpus facts and the export they came from."""
+
+    export_path: str
+    export_trace_count: int
+    truncated: bool
+    max_traces: int
 
 
 class _RunSummary(BaseModel):
@@ -247,40 +283,172 @@ class HepTraceLoader:
     def _load(self, client: httpx.Client, key: str) -> TraceSnapshot:
         # The window is listed completely, so the selected conversations are complete too.
         # ponytail: lists every run of the window; fine for days of traffic, add paging limits if not.
-        selected: dict[str, list[_RunSummary]] = {}
-        for summary in self._summaries(client, key):
-            group = summary.search_session_id or f"run:{summary.query_id}"
-            if group in selected or len(selected) < self.config.max_traces:
-                selected.setdefault(group, []).append(summary)
+        selected, _ = _newest_conversations(self._summaries(client, key), self.config.max_traces)
         records = []
-        for group in selected.values():
-            for summary in group:
-                # ponytail: sequential exports; use a small thread pool if loads are slow.
-                run = _HepRun.model_validate(
-                    self._get(client, key, f"/{quote(summary.query_id, safe='')}/export")
-                )
-                if run.query_id != summary.query_id:
-                    raise HepTraceLoadError("HEP export belongs to a different run")
-                records.append(_record(run))
+        for summary in selected:
+            # ponytail: sequential exports; use a small thread pool if loads are slow.
+            run = _HepRun.model_validate(
+                self._get(client, key, f"/{quote(summary.query_id, safe='')}/export")
+            )
+            if run.query_id != summary.query_id:
+                raise HepTraceLoadError("HEP export belongs to a different run")
+            records.append(_record(run))
         return TraceSnapshot(assemble(records))
 
     def describe(self) -> HepTraceDescription:
-        traces = list(self._snapshot) if self._snapshot is not None else []
-        spans = [span for trace in traces for span in _walk(trace.root_spans)]
-        return HepTraceDescription(
-            source="hep",
-            trace_count=len(traces),
-            span_count=sum("hep" in span.attributes for span in spans),
-            call_count=sum(span.kind is SpanKind.TOOL for span in spans),
-            distinct_cases=len({trace.case_id or trace.id for trace in traces}),
-            distinct_sessions=len({trace.session_id for trace in traces if trace.session_id}),
-            api_url=self._api_url,
-            workspace=self.config.workspace,
-            service_id=self.config.service_id,
-            from_timestamp=self.config.from_timestamp.isoformat(),
-            to_timestamp=self.config.to_timestamp.isoformat(),
-            max_traces=self.config.max_traces,
-        )
+        return {
+            **_describe_corpus("hep", self._snapshot),
+            "api_url": self._api_url,
+            "workspace": self.config.workspace,
+            "service_id": self.config.service_id,
+            "from_timestamp": self.config.from_timestamp.isoformat(),
+            "to_timestamp": self.config.to_timestamp.isoformat(),
+            "max_traces": self.config.max_traces,
+        }
+
+
+@dataclass
+class HepFileTraceLoader:
+    """Load run exports saved from the platform, selecting conversations as a live load does.
+
+    Each record is one run as the platform exports it, from the service's
+    ``.../traces/{query_id}/export`` endpoint or a trace's "Export as JSON" action.
+    """
+
+    config: HepFileTraceConfig
+    _snapshot: TraceSnapshot | None = field(default=None, init=False, repr=False)
+    _export_trace_count: int = field(default=0, init=False, repr=False)
+    _truncated: bool = field(default=False, init=False, repr=False)
+
+    def load(self) -> TraceSnapshot:
+        self._snapshot = None
+        exports = _read_exports(self.config.path)
+        newest_first = sorted(exports, key=lambda export: export.order, reverse=True)
+        selected, conversations = _newest_conversations(newest_first, self.config.max_traces)
+        records = []
+        for export in selected:
+            record = _record(export.run)
+            record.trace.source_url = export.url
+            records.append(record)
+        try:
+            snapshot = TraceSnapshot(assemble(records))
+        except ValueError as error:
+            raise HepTraceLoadError(f"Invalid HEP export {self.config.path}: {error}") from error
+        self._export_trace_count = len(exports)
+        self._truncated = conversations > self.config.max_traces
+        self._snapshot = snapshot
+        return snapshot
+
+    def describe(self) -> HepFileTraceDescription:
+        path = str(self.config.path.resolve())
+        return {
+            **_describe_corpus(f"hep-export:{path}", self._snapshot),
+            "export_path": path,
+            "export_trace_count": self._export_trace_count,
+            "truncated": self._truncated,
+            "max_traces": self.config.max_traces,
+        }
+
+
+class _Conversational(Protocol):
+    @property
+    def query_id(self) -> str: ...
+
+    @property
+    def search_session_id(self) -> str | None: ...
+
+
+_RunT = TypeVar("_RunT", bound=_Conversational)
+
+
+def _newest_conversations(
+    newest_first: Iterable[_RunT], max_traces: int
+) -> tuple[list[_RunT], int]:
+    """The runs of the newest ``max_traces`` conversations, and how many conversations there were.
+
+    Runs sharing a ``search_session_id`` are one conversation; a run without one is its own.
+    """
+    selected: dict[str, list[_RunT]] = {}
+    seen: set[str] = set()
+    for run in newest_first:
+        group = run.search_session_id or f"run:{run.query_id}"
+        seen.add(group)
+        if group in selected or len(selected) < max_traces:
+            selected.setdefault(group, []).append(run)
+    return [run for group in selected.values() for run in group], len(seen)
+
+
+@dataclass(frozen=True)
+class _Export:
+    run: _HepRun
+    order: tuple[datetime, str]  # created_at, then query_id: newest first after a reverse sort
+    url: str
+
+    @property
+    def query_id(self) -> str:
+        return self.run.query_id
+
+    @property
+    def search_session_id(self) -> str | None:
+        return self.run.search_session_id
+
+
+_CREATED_AT: TypeAdapter[datetime] = TypeAdapter(AwareDatetime)
+
+
+def _export_files(path: Path) -> list[Path]:
+    if not path.is_dir():
+        return [path]
+    files = sorted(p for p in path.iterdir() if p.is_file() and p.suffix in {".json", ".jsonl"})
+    if not files:
+        raise HepTraceLoadError(f"HEP export directory {path} has no .json or .jsonl files")
+    return files
+
+
+def _read_exports(path: Path) -> list[_Export]:
+    """Every run in the export, validated; a run may appear only once."""
+    exports: list[_Export] = []
+    seen: set[str] = set()
+    for file in _export_files(path):
+        try:
+            text = file.read_bytes().decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise HepTraceLoadError(f"HEP export {file} is not UTF-8 text") from error
+        if file.suffix == ".jsonl":
+            lines = [(n, line) for n, line in enumerate(text.splitlines(), 1) if line.strip()]
+        else:
+            lines = [(None, text)]
+        if not lines:
+            raise HepTraceLoadError(f"HEP export {file} contains no runs")
+        for line_number, payload in lines:
+            where = f"{file}" if line_number is None else f"{file}, line {line_number}"
+            try:
+                run = _HepRun.model_validate_json(payload)
+                created_at = _CREATED_AT.validate_python((run.model_extra or {}).get("created_at"))
+            except ValidationError as error:
+                raise HepTraceLoadError(
+                    f"HEP export {where} is not a run export with created_at: {error}"
+                ) from error
+            if run.query_id in seen:
+                raise HepTraceLoadError(f"HEP export {where} repeats run {run.query_id}")
+            seen.add(run.query_id)
+            exports.append(
+                _Export(run, (created_at, run.query_id), file_source_url(file, line_number))
+            )
+    return exports
+
+
+def _describe_corpus(source: str, snapshot: TraceSnapshot | None) -> _HepCorpusDescription:
+    traces = list(snapshot) if snapshot is not None else []
+    spans = [span for trace in traces for span in _walk(trace.root_spans)]
+    return {
+        "source": source,
+        "trace_count": len(traces),
+        "span_count": sum("hep" in span.attributes for span in spans),
+        "call_count": sum(span.kind is SpanKind.TOOL for span in spans),
+        "distinct_cases": len({trace.case_id or trace.id for trace in traces}),
+        "distinct_sessions": len({trace.session_id for trace in traces if trace.session_id}),
+    }
 
 
 def _walk(roots: list[Span]) -> Iterator[Span]:
@@ -769,6 +937,9 @@ def _record(run: _HepRun) -> Record:
 __all__ = [
     "HEP_DEFAULT_API_URL",
     "HEP_DEFAULT_MAX_TRACES",
+    "HepFileTraceConfig",
+    "HepFileTraceDescription",
+    "HepFileTraceLoader",
     "HepTraceConfig",
     "HepTraceDescription",
     "HepTraceLoadError",

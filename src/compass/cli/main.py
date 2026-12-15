@@ -99,7 +99,13 @@ from trace_ingest.loaders.arize_ax import (
     ArizeAXTraceLoader,
 )
 from trace_ingest.loaders.gym import GymTraceLoader
-from trace_ingest.loaders.hep import HEP_DEFAULT_MAX_TRACES, HepTraceConfig, HepTraceLoader
+from trace_ingest.loaders.hep import (
+    HEP_DEFAULT_MAX_TRACES,
+    HepFileTraceConfig,
+    HepFileTraceLoader,
+    HepTraceConfig,
+    HepTraceLoader,
+)
 from trace_ingest.loaders.phoenix import (
     PHOENIX_DEFAULT_MAX_TRACES,
     PhoenixTraceConfig,
@@ -196,6 +202,13 @@ def _configured_trace_loader(config: TraceConfig) -> TraceLoader:
                 from_timestamp=source.from_timestamp,
                 to_timestamp=source.to_timestamp,
                 api_url=source.api_url,
+                max_traces=config.max_traces or HEP_DEFAULT_MAX_TRACES,
+            )
+        )
+    if config.hep_trace_export_file is not None:
+        return HepFileTraceLoader(
+            HepFileTraceConfig(
+                path=config.hep_trace_export_file.path,
                 max_traces=config.max_traces or HEP_DEFAULT_MAX_TRACES,
             )
         )

@@ -7,13 +7,19 @@ import copy
 import json
 import time
 from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from nooa.unifiedllm import FakeLLMClient
 
+import compass.cli.main as cli
 from compass.cli.main import _check_environment, _configured_trace_loader, get_config
 from trace_ingest.loaders.helper.merge import assemble
 from trace_ingest.loaders.hep import (
+    HepFileTraceConfig,
+    HepFileTraceLoader,
     HepTraceConfig,
     HepTraceLoader,
     HepTraceLoadError,
@@ -22,6 +28,7 @@ from trace_ingest.loaders.hep import (
     _record,
 )
 from trace_ingest.models import UNSET, Initiator, SpanKind, TurnRole
+from trace_ingest.source_links import file_source_url
 
 START = datetime(2026, 11, 1, tzinfo=timezone.utc)
 END = datetime(2026, 11, 2, tzinfo=timezone.utc)
@@ -597,3 +604,157 @@ def test_cli_configuration_credentials_and_loader_selection(monkeypatch, tmp_pat
     monkeypatch.delenv("HEP_API_KEY")
     with pytest.raises(ValueError, match="HEP_API_KEY"):
         _check_environment(run)
+
+
+# ---- run exports --------------------------------------------------------------------------------
+
+
+def write_exports(directory, runs, jsonl=()):
+    """Save each run as the platform exports it; the runs named in ``jsonl`` share one JSONL file."""
+    directory.mkdir(exist_ok=True)
+    for run in runs:
+        if run["query_id"] not in jsonl:
+            (directory / f"{run['query_id']}.json").write_text(json.dumps(run))
+    lines = [json.dumps(run) for run in runs if run["query_id"] in jsonl]
+    if lines:
+        (directory / "runs.jsonl").write_text("\n".join(lines) + "\n")
+    return directory
+
+
+def without_links(value):
+    if isinstance(value, dict):
+        return {key: without_links(item) for key, item in value.items() if key != "source_url"}
+    if isinstance(value, list):
+        return [without_links(item) for item in value]
+    return value
+
+
+def live_load(monkeypatch, runs, **kwargs):
+    monkeypatch.setenv("HEP_API_KEY", "test-secret")
+    newest_first = sorted(runs.values(), key=lambda run: run["created_at"], reverse=True)
+
+    def respond(request):
+        if request.url.path.endswith("/traces"):
+            return httpx.Response(
+                200, json={"data": [summary(run) for run in newest_first], "has_more": False}
+            )
+        return httpx.Response(200, json=runs[request.url.path.split("/")[-2]])
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        loader = HepTraceLoader(config(**kwargs), client)
+        return loader.load(), loader.describe()
+
+
+def test_exports_load_the_conversations_a_live_load_selects(tmp_path, monkeypatch):
+    runs = {
+        qid: make_run(qid, session, t0=t0)
+        for qid, session, t0 in (("a-new", "s-a", 40), ("b", "s-b", 30), ("a-old", "s-a", 20))
+    }
+    runs["c"] = make_run("c", None, t0=10)
+    path = write_exports(tmp_path / "exports", runs.values(), jsonl={"b", "c"})
+    monkeypatch.delenv("HEP_API_KEY", raising=False)  # exports need no platform credentials
+    loader = HepFileTraceLoader(HepFileTraceConfig(path, max_traces=2))
+    offline = list(loader.load())
+    live, live_description = live_load(monkeypatch, runs, max_traces=2)
+
+    assert [trace.id for trace in offline] == ["session:s-a", "session:s-b"]
+    assert [without_links(t.model_dump()) for t in offline] == [
+        without_links(t.model_dump()) for t in live
+    ]
+    description = loader.describe()
+    assert description["source"] == f"hep-export:{path.resolve()}"
+    assert description["export_path"] == str(path.resolve())
+    assert (description["export_trace_count"], description["truncated"]) == (4, True)
+    for key in ("trace_count", "span_count", "call_count", "distinct_sessions"):
+        assert description[key] == live_description[key]
+
+
+def test_each_run_links_to_its_export_file_and_line(tmp_path):
+    runs = [make_run("one", None, t0=10), make_run("two", None, t0=20), make_run("three", None)]
+    write_exports(tmp_path, runs, jsonl={"one", "two"})
+    traces = list(HepFileTraceLoader(HepFileTraceConfig(tmp_path)).load())
+    assert [trace.id for trace in traces] == ["two", "one", "three"]  # newest first
+    links = {trace.id: trace.source_url for trace in traces}
+    assert links == {
+        "one": file_source_url(tmp_path / "runs.jsonl", 1),
+        "two": file_source_url(tmp_path / "runs.jsonl", 2),
+        "three": file_source_url(tmp_path / "three.json"),
+    }
+    single = HepFileTraceLoader(HepFileTraceConfig(tmp_path / "three.json"))
+    assert [trace.id for trace in single.load()] == ["three"]
+    assert single.describe()["truncated"] is False
+
+
+def _export_without(key):
+    run = make_run(session=None)
+    del run[key]
+    return json.dumps(run)
+
+
+def _naive_export():
+    run = make_run(session=None)
+    run["created_at"] = "2026-11-01T00:00:00"
+    return json.dumps(run)
+
+
+def _broken_graph_export():
+    run = make_run(session=None)
+    run["haystack_trace"]["traces"][1]["parent_span_id"] = "absent"
+    return json.dumps(run)
+
+
+@pytest.mark.parametrize(
+    "name,contents,match",
+    [
+        ("run.json", b"\xff", "UTF-8"),
+        ("run.json", "{", "not a run export"),
+        ("runs.jsonl", json.dumps(make_run(session=None)) + "\n{\n", "line 2"),
+        ("run.json", _export_without("created_at"), "created_at"),
+        ("run.json", _naive_export(), "created_at"),
+        ("run.json", json.dumps({"data": [], "has_more": False}), "not a run export"),
+        ("runs.jsonl", "\n".join([json.dumps(make_run(session=None))] * 2), "repeats run run-1"),
+        ("runs.jsonl", "\n", "no runs"),
+        ("run.json", _broken_graph_export(), "missing parent"),
+    ],
+)
+def test_malformed_exports_fail_instead_of_loading_part_of_them(tmp_path, name, contents, match):
+    path = tmp_path / name
+    path.write_bytes(contents if isinstance(contents, bytes) else contents.encode())
+    with pytest.raises(HepTraceLoadError, match=match):
+        HepFileTraceLoader(HepFileTraceConfig(path)).load()
+
+
+def test_an_export_directory_needs_export_files_and_max_traces_is_validated(tmp_path):
+    (tmp_path / "notes.txt").write_text("not an export")
+    with pytest.raises(HepTraceLoadError, match=r"no \.json or \.jsonl files"):
+        HepFileTraceLoader(HepFileTraceConfig(tmp_path)).load()
+    with pytest.raises(ValueError, match="max_traces"):
+        HepFileTraceConfig(tmp_path, max_traces=0)
+
+
+def test_cli_analyzes_exports_through_compass_signals_without_a_hep_key(
+    tmp_path, monkeypatch, select_signals
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("HEP_API_KEY", raising=False)
+    monkeypatch.setenv("COMPASS_API_KEY", "model-key")
+    path = write_exports(tmp_path / "exports", [make_run(f"run-{i}", None, t0=i) for i in range(4)])
+    args = ["--trace.hep-trace-export-file.path", str(path), "--trace.max-traces", "3"]
+    run = get_config(args)
+    assert _check_environment(run) == "model-key"
+    loader = _configured_trace_loader(run.trace)
+    assert isinstance(loader, HepFileTraceLoader) and loader.config.max_traces == 3
+
+    compile_insights = AsyncMock(return_value=[])
+    monkeypatch.setattr(cli, "_build_llm", lambda *args: FakeLLMClient())
+    monkeypatch.setattr(
+        cli,
+        "InsightCompilation",
+        lambda **kwargs: SimpleNamespace(compile_insights=compile_insights),
+    )
+    signals = json.dumps(select_signals(tool_issues={}))
+    output = ["--output-path", str(tmp_path / "insights.yml"), "--compass-signals", signals]
+    assert cli.main([*args, *output]) == cli.EXIT_OK
+    (results, snapshot, *_), _ = compile_insights.call_args
+    assert [result.signal_name for result in results] == ["tool-issues"]
+    assert [trace.id for trace in snapshot] == ["run-3", "run-2", "run-1"]

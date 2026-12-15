@@ -62,6 +62,29 @@ IDs with their run IDs, and puts the original span trees under a conversation ag
 joins the recorded conversations and removes the history each request repeats. Original run
 metadata stays in `attributes.records`.
 
+## Use an export
+
+Compass can also read runs you exported from the platform, so it needs no HEP credentials.
+Each run's export is the response of
+`GET /api/v1/workspaces/{workspace}/deployments/{service_id}/traces/{query_id}/export`,
+the same JSON a trace's **Export as JSON** action downloads. Save each run as its own
+`.json` file, or one run per line in a `.jsonl` file. Then replace the `trace` section with:
+
+```yaml
+trace:
+  max_traces: 100
+  hep_trace_export_file:
+    path: exports/hep
+```
+
+`path` is one `.json` or `.jsonl` file, or a directory of immediate `.json` and `.jsonl`
+files. The loader validates the whole export before it selects anything, then keeps the
+`max_traces` newest conversations, ranked by their newest run's `created_at`, as a live load
+does. Export every run of a session you want analyzed: a session is only as complete as the
+runs in the export. A run repeated in the export, a run without a timezone-aware
+`created_at`, or a file that is not a run export stops ingestion. Evidence links point at the
+export file and, for `.jsonl`, the line.
+
 ## Trace data
 
 The platform exports each run as a Haystack trace. Compass reads agent-based services in full:

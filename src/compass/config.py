@@ -160,6 +160,12 @@ class HepConfig(ConfigModel):
         return self
 
 
+class HepTraceExportFileConfig(ConfigModel):
+    """Read run exports of one Haystack Enterprise Platform service."""
+
+    path: Path
+
+
 class PhoenixConfig(ConfigModel):
     """Read complete traces from an Arize Phoenix project."""
 
@@ -254,6 +260,9 @@ class TraceConfig(ConfigModel):
     hep: HepConfig | None = Field(
         default=None, description="Live Haystack Enterprise Platform trace loader"
     )
+    hep_trace_export_file: HepTraceExportFileConfig | None = Field(
+        default=None, description="Haystack Enterprise Platform run export file loader"
+    )
     langfuse: LangfuseConfig | None = Field(
         default=None,
         description="Live Langfuse v3/v4 trace loader",
@@ -286,6 +295,7 @@ class TraceConfig(ConfigModel):
                 self.arize_ax,
                 self.phoenix,
                 self.hep,
+                self.hep_trace_export_file,
                 self.langfuse,
                 self.langfuse_trace_export_file,
                 self.langsmith,

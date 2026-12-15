@@ -26,6 +26,9 @@ from trace_ingest.loaders.gym import (
     GymTraceLoadError,
 )
 from trace_ingest.loaders.hep import (
+    HepFileTraceConfig,
+    HepFileTraceDescription,
+    HepFileTraceLoader,
     HepTraceConfig,
     HepTraceDescription,
     HepTraceLoader,
@@ -53,6 +56,9 @@ from trace_ingest.loaders.phoenix import (
 )
 
 __all__ = [
+    "HepFileTraceConfig",
+    "HepFileTraceDescription",
+    "HepFileTraceLoader",
     "HepTraceConfig",
     "HepTraceDescription",
     "HepTraceLoader",
