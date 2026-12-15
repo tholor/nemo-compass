@@ -32,6 +32,16 @@ the provider. Direct access uses the provider's default endpoint; remove any old
 For OpenAI directly, also unset inherited `OPENAI_API_BASE` and `OPENAI_BASE_URL`
 gateway overrides.
 
+For Amazon Bedrock:
+
+```dotenv
+COMPASS_MODEL=bedrock/eu.anthropic.claude-sonnet-5-5
+```
+
+Bedrock needs no `COMPASS_API_KEY`: LiteLLM signs requests with your AWS credentials
+(environment variables, profile or role) and region. To use a Bedrock API key instead,
+set it as `COMPASS_API_KEY`. `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` are not used for Bedrock.
+
 You can also use an OpenAI-compatible gateway by setting its model name and API base:
 
 ```dotenv

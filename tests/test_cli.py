@@ -99,9 +99,30 @@ def test_environment_accepts_dotenv_and_existing_key_aliases(
     assert cli._check_environment(config) == "exported-model-key"
 
 
+def test_bedrock_uses_aws_credentials_without_a_key(clean_environment, monkeypatch):
+    # Another provider's key would reach Bedrock as a bearer token, so Bedrock ignores the fallbacks.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "anthropic-key")
+    trace = {"filesystem": {"path": "traces.jsonl"}}
+    config = RunConfig(trace=trace, model="bedrock/eu.anthropic.claude-sonnet-5-5")
+    assert cli._check_environment(config) is None
+
+    monkeypatch.setenv("COMPASS_API_KEY", "bedrock-api-key")
+    assert cli._check_environment(config) == "bedrock-api-key"
+
+    monkeypatch.delenv("COMPASS_API_KEY")
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    with pytest.raises(cli.SetupError, match="COMPASS_API_KEY"):
+        cli._check_environment(RunConfig(trace=trace, model="anthropic/claude-sonnet-4-6"))
+
+
 @pytest.mark.parametrize(
     "model",
-    ["anthropic/claude-sonnet-4-6", "openrouter/anthropic/claude-sonnet-4.6", "openai/test"],
+    [
+        "anthropic/claude-sonnet-4-6",
+        "openrouter/anthropic/claude-sonnet-4.6",
+        "bedrock/eu.anthropic.claude-sonnet-5-5",
+        "openai/test",
+    ],
 )
 @pytest.mark.parametrize("fallback", ["OPENAI_API_BASE", "OPENAI_BASE_URL"])
 def test_model_endpoint_does_not_inherit_another_provider_gateway(

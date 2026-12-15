@@ -124,12 +124,21 @@ class SetupError(ValueError):
     """Required settings are missing from the environment for this run."""
 
 
-def _check_environment(config: RunConfig) -> str:
-    """Check the selected integrations before constructing clients or loading traces."""
+def _check_environment(config: RunConfig) -> str | None:
+    """Check the selected integrations before constructing clients or loading traces.
+
+    Returns the model's API key, or None for a Bedrock model without one: LiteLLM then signs
+    with the AWS credential chain (environment, profile or role).
+    """
 
     load_dotenv()
-    api_key = resolve(ENV_API_KEY)
-    required = {f"{ENV_API_KEY} — API key for the configured model": api_key}
+    required: dict[str, str | None] = {}
+    if _configured_model(config).startswith("bedrock/"):
+        # Optional, as a Bedrock API key. No OpenAI/Anthropic fallback: it would be sent to Bedrock.
+        api_key = os.environ.get(ENV_API_KEY) or None
+    else:
+        api_key = resolve(ENV_API_KEY)
+        required[f"{ENV_API_KEY} — API key for the configured model"] = api_key
     if config.trace.langsmith is not None:
         # Match the LangSmith SDK's legacy alias without importing the optional SDK.
         required["LANGSMITH_API_KEY — API key for LangSmith"] = os.environ.get(
@@ -171,7 +180,6 @@ def _check_environment(config: RunConfig) -> str:
             "or export them in your shell, then rerun the command.\n"
             "Setup: https://github.com/NVIDIA-NeMo/labs-nemo-compass/blob/main/docs/model-access.md"
         )
-    assert api_key is not None
     return api_key
 
 
@@ -429,13 +437,13 @@ def _configured_model(config: RunConfig) -> str:
     return config.model or resolve(ENV_MODEL) or DEFAULT_MODEL
 
 
-def _build_llm(config: RunConfig, api_key: str) -> CompletionClient:
+def _build_llm(config: RunConfig, api_key: str | None) -> CompletionClient:
     """Construct an LLM client with the run's shared model settings."""
 
     model = _configured_model(config)
     api_base = config.api_base or os.environ.get(ENV_API_BASE)
     # A gateway configured for OpenAI must not redirect native provider routes.
-    if not api_base and not model.startswith(("anthropic/", "openrouter/")):
+    if not api_base and not model.startswith(("anthropic/", "openrouter/", "bedrock/")):
         api_base = resolve(ENV_API_BASE)
 
     return CompletionClient(
@@ -505,7 +513,7 @@ async def _generate_insights(config: RunConfig, output: RunOutput) -> RunResult:
 
 async def _compile_evidence(
     config: RunConfig,
-    api_key: str,
+    api_key: str | None,
     snapshot: TraceSnapshot,
     result: RunResult,
     output: RunOutput,
