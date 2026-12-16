@@ -292,7 +292,8 @@ class HepTraceLoader:
             )
             if run.query_id != summary.query_id:
                 raise HepTraceLoadError("HEP export belongs to a different run")
-            records.append(_record(run))
+            if _has_spans(run):
+                records.append(_record(run))
         return TraceSnapshot(assemble(records))
 
     def describe(self) -> HepTraceDescription:
@@ -323,7 +324,11 @@ class HepFileTraceLoader:
     def load(self) -> TraceSnapshot:
         self._snapshot = None
         exports = _read_exports(self.config.path)
-        newest_first = sorted(exports, key=lambda export: export.order, reverse=True)
+        newest_first = sorted(
+            (export for export in exports if _has_spans(export.run)),
+            key=lambda export: export.order,
+            reverse=True,
+        )
         selected, conversations = _newest_conversations(newest_first, self.config.max_traces)
         records = []
         for export in selected:
@@ -910,6 +915,14 @@ def _normalize_run(run: _HepRun) -> Trace:
         },
         losses=losses,
     )
+
+
+def _has_spans(run: _HepRun) -> bool:
+    """Whether the run recorded spans. A run cancelled before it started has none: skip it."""
+    if run.haystack_trace.traces:
+        return True
+    _LOGGER.warning("Skipping HEP run %s: it has no spans", run.query_id)
+    return False
 
 
 def _record(run: _HepRun) -> Record:

@@ -446,16 +446,18 @@ def _build_llm(config: RunConfig, api_key: str | None) -> CompletionClient:
     if not api_base and not model.startswith(("anthropic/", "openrouter/", "bedrock/")):
         api_base = resolve(ENV_API_BASE)
 
+    # Claude, direct or on Bedrock, needs LiteLLM's native translation, not raw OpenAI fields:
+    # Bedrock rejects a raw reasoning_effort as an extra input.
+    claude = model.startswith("anthropic/") or (
+        model.startswith("bedrock/") and "anthropic." in model
+    )
     return CompletionClient(
         model=model,
         api_base=api_base or None,
         api_key=api_key,
         max_tokens=config.max_tokens or DEFAULT_MAX_TOKENS,
         reasoning_effort=DEFAULT_REASONING_EFFORT,
-        # Anthropic needs LiteLLM's native translation, not raw OpenAI fields.
-        allowed_openai_params=[]
-        if model.startswith("anthropic/")
-        else ["tool_choice", "reasoning_effort"],
+        allowed_openai_params=[] if claude else ["tool_choice", "reasoning_effort"],
         drop_params=True,
     )
 

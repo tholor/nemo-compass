@@ -389,6 +389,19 @@ def test_invalid_graphs_fail_instead_of_returning_partial_traces(corruption, mat
         _normalize_run(_HepRun.model_validate(run))
 
 
+def test_runs_without_spans_are_skipped(tmp_path):
+    cancelled = make_run()
+    cancelled["query_id"] = "cancelled"
+    cancelled["search_session_id"] = None
+    cancelled["haystack_trace"]["traces"] = []
+    (tmp_path / "ok.json").write_text(json.dumps(make_run()))
+    (tmp_path / "cancelled.json").write_text(json.dumps(cancelled))
+    loader = HepFileTraceLoader(HepFileTraceConfig(tmp_path))
+    snapshot = loader.load()
+    assert len(snapshot) == 1
+    assert loader.describe()["export_trace_count"] == 2
+
+
 def config(**kwargs):
     kwargs.setdefault("api_url", BASE)
     return HepTraceConfig("ws-1", "svc-1", START, END, **kwargs)

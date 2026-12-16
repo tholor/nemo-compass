@@ -175,6 +175,25 @@ def test_anthropic_parameters_are_translated_to_native_fields(clean_environment,
     assert native["tool_choice"] == {"type": "auto"}
 
 
+def test_bedrock_claude_gets_no_raw_reasoning_effort(clean_environment, monkeypatch):
+    """Bedrock rejects reasoning_effort as an extra input; LiteLLM maps it to output_config."""
+    from litellm.utils import get_optional_params
+
+    client = Mock()
+    monkeypatch.setattr(cli, "CompletionClient", client)
+    config = RunConfig(
+        trace={"filesystem": {"path": "traces.jsonl"}},
+        model="bedrock/eu.anthropic.claude-sonnet-4-6",
+        max_tokens=8192,
+    )
+    cli._build_llm(config, None)
+    params = dict(client.call_args.kwargs)
+    params["model"] = "eu.anthropic.claude-sonnet-4-6"
+    native = get_optional_params(**params, custom_llm_provider="bedrock")
+    assert "reasoning_effort" not in native
+    assert native["output_config"]["effort"] == "high"
+
+
 @pytest.mark.parametrize("save_file", [True, False])
 def test_cli_preserves_existing_insights_without_synthesizing_empty_evidence(
     clean_environment, tmp_path, monkeypatch, capsys, select_signals, save_file
